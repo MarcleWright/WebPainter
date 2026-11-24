@@ -5,6 +5,7 @@ import { inputPointerBusy, panHeld, setInputPointerBusy } from '../app/heldPan';
 import type { DocumentSession } from '../app/session';
 import { ui, useApp } from '../app/store';
 import { BRUSH_HARDNESS_MAX_PERCENT, clampBrushHardness, clampBrushSize } from '../brush/controls';
+import { roundFalloff, roundTip, roundTipScreenAxes, usesComputedRoundTip } from '../brush/roundTip';
 import type { BrushSettings } from '../tools/toolTypes';
 
 const RIGHT_BUTTON = 2;
@@ -154,13 +155,33 @@ export class BrushResize {
     const radius = size * gesture.session.view.zoom / 2;
     const effectiveHardness = gesture.tool === 'pencil' ? 1 : clampBrushHardness(brush.hardness);
     g.save();
-    g.beginPath();
-    g.arc(anchorX, anchorY, radius, 0, Math.PI * 2);
-    const gradient = g.createRadialGradient(anchorX, anchorY, 0, anchorX, anchorY, radius);
-    gradient.addColorStop(effectiveHardness, 'rgba(240,64,54,0.55)');
-    gradient.addColorStop(1, effectiveHardness === 1 ? 'rgba(240,64,54,0.55)' : 'rgba(240,64,54,0)');
-    g.fillStyle = gradient;
-    g.fill();
+    if (gesture.tool === 'brush' && usesComputedRoundTip(brush)) {
+      const tip = roundTip(size / 2, brush.roundness, brush.angle * Math.PI / 180, effectiveHardness);
+      g.save();
+      g.translate(anchorX, anchorY);
+      g.transform(...roundTipScreenAxes(tip, gesture.session.view.matrix()));
+      const gradient = g.createRadialGradient(0, 0, 0, 0, 0, tip.outer);
+      for (let i = 0; i < 24; i++) {
+        const stop = i / 24;
+        gradient.addColorStop(stop, `rgba(240,64,54,${0.55 * roundFalloff(tip.outer * stop, tip.core, tip.shoulder)})`);
+      }
+      gradient.addColorStop(1, 'rgba(240,64,54,0)');
+      g.fillStyle = gradient;
+      g.beginPath();
+      g.arc(0, 0, tip.outer, 0, Math.PI * 2);
+      g.fill();
+      g.beginPath();
+      g.arc(0, 0, tip.minor, 0, Math.PI * 2);
+      g.restore();
+    } else {
+      g.beginPath();
+      g.arc(anchorX, anchorY, radius, 0, Math.PI * 2);
+      const gradient = g.createRadialGradient(anchorX, anchorY, 0, anchorX, anchorY, radius);
+      gradient.addColorStop(effectiveHardness, 'rgba(240,64,54,0.55)');
+      gradient.addColorStop(1, effectiveHardness === 1 ? 'rgba(240,64,54,0.55)' : 'rgba(240,64,54,0)');
+      g.fillStyle = gradient;
+      g.fill();
+    }
     g.strokeStyle = '#181818';
     g.lineWidth = 3;
     g.stroke();

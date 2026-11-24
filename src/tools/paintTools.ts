@@ -4,7 +4,8 @@ import type { Tool, ToolHost, ToolPointer } from './tool';
 import type { ToolId, BrushSettings } from './toolTypes';
 import { opts, toast } from './helpers';
 import { ui, useApp } from '../app/store';
-import { DabEmitter, dabBounds, dabCoverage, InputSample, makeTipSampler, TipSampler, Dab } from '../brush/engine';
+import { DabEmitter, dabBounds, dabCoverage, dabRegions, MAX_DAB_REGION_PIXELS, InputSample, makeTipSampler, TipSampler, Dab } from '../brush/engine';
+import { roundTip, roundTipHitsRect, roundTipScreenAxes, usesComputedRoundTip } from '../brush/roundTip';
 import {
   BackgroundEraseOp, CloneOp, ColorReplaceOp, FocusOp, MaskAccumulateOp, MixerOp, PaintOp, PatternStampOp, SmudgeOp, StrokeOp, ToneOp, healColors, type StrokeContext,
 } from '../brush/paintOps';
@@ -148,16 +149,18 @@ export class PaintTool implements Tool {
   /** Creates the stroke operation for one plate (null when the stroke cannot start). */
   private buildOp(s: DocumentSession, p: ToolPointer, ctx: StrokeContext, original: TiledRaster, res: ResolvedTarget, layer: Layer | null, fg: RGB, bg: RGB, composite: (r: Rect) => Float32Array, plate: number): StrokeOp | null {
     const b = this.brush!;
+    const computed = this.kind === 'brush' && usesComputedRoundTip(b);
     if ((this.kind === 'brush' || (this.kind === 'eraser' && opts().eraser.mode === 'brush')) &&
         this.target?.kind === 'layer' && layer?.kind === 'pixel' && layer.blendMode === 'normal' &&
         s.doc.canvas.colorMode === 'rgb' && ctx.target.raster.depth === 8 && ctx.target.raster.fill === 0 &&
         !ctx.selection && !ctx.lockAlpha && !layer.mask && !layer.vectorMask &&
         b.blendMode === 'normal' && b.tip === 'round' && b.texture === 'none' && b.count === 1 &&
-        !b.scatter && !b.airbrush && b.size <= 512 && !b.dynamics.sizeFromVelocity && !b.dynamics.sizeJitter) {
-      return new BatchedPaintOp(ctx, fg, this.kind === 'eraser');
+        !b.scatter && !b.airbrush && (computed || b.size <= 512) && !b.dynamics.sizeFromVelocity && !b.dynamics.sizeJitter) {
+      return new BatchedPaintOp(ctx, fg, this.kind === 'eraser', computed);
     }
     switch (this.kind) {
       case 'brush':
+        return new PaintOp(ctx, fg, b.blendMode, false, bg, computed);
       case 'pencil':
         return new PaintOp(ctx, fg, this.brush!.blendMode, false, bg);
       case 'eraser':
@@ -229,16 +232,26 @@ export class PaintTool implements Tool {
   private applyDabs(h: ToolHost, dabs: Dab[]) {
     if (!this.op || !this.brush) return;
     const batch = this.op instanceof BatchedPaintOp ? this.op : null;
+    const brush = this.brush;
+    const computed = this.kind === 'brush' && usesComputedRoundTip(brush);
     if (dabs.length > 1) batch?.beginBatch();
     try {
       for (const d of dabs) {
-        const r = dabBounds(d);
-        if (batch && this.coverageBuffer.length < r.w * r.h) this.coverageBuffer = new Float32Array(r.w * r.h);
-        const cov = dabCoverage(d, r, this.brush, this.tip, batch ? this.coverageBuffer : undefined);
-        // Each op may scale its coverage copy by the selection.
-        for (let k = this.ops.length - 1; k >= 0; k--) this.ops[k].apply(d, k ? cov.slice() : cov, r);
-        this.pending = union(this.pending, r);
-        this.strokeDirty = union(this.strokeDirty, r);
+        const profile = computed ? roundTip(d.radius, d.roundness, d.angle, brush.hardness) : undefined;
+        const bounds = dabBounds(d, profile);
+        const clipped = profile ? this.op.clipDab(bounds) : bounds;
+        // A later dab can reweight the stroke's earlier accumulated coverage anywhere in its bounds.
+        const firstSplit = this.strokeDirty === null && clipped.w * clipped.h > MAX_DAB_REGION_PIXELS;
+        for (const r of profile ? dabRegions(clipped) : [clipped]) {
+          if (profile && firstSplit && !roundTipHitsRect(d.x, d.y, profile, r)) continue;
+          const n = r.w * r.h;
+          if ((batch || profile) && this.coverageBuffer.length < n) this.coverageBuffer = new Float32Array(n);
+          const cov = dabCoverage(d, r, brush, this.tip, batch || profile ? this.coverageBuffer : undefined, profile);
+          // Each op may scale its coverage copy by the selection.
+          for (let k = this.ops.length - 1; k >= 0; k--) this.ops[k].apply(d, k ? cov.slice(0, n) : cov, r);
+          this.pending = union(this.pending, r);
+          this.strokeDirty = union(this.strokeDirty, r);
+        }
       }
     } finally { if (dabs.length > 1) batch?.endBatch(); }
     this.flush(h);
@@ -344,6 +357,29 @@ export class PaintTool implements Tool {
     const z = h.session.view.zoom;
     const r = (b.size / 2) * z;
     const { sx, sy } = this.hoverPos;
+    if (this.kind === 'brush' && usesComputedRoundTip(b)) {
+      const tip = roundTip(b.size / 2, b.roundness, b.angle * Math.PI / 180, b.hardness);
+      g.save();
+      g.beginPath();
+      if (tip.half * z / tip.sizeRatio < 3) {
+        g.moveTo(sx - 5, sy); g.lineTo(sx + 5, sy);
+        g.moveTo(sx, sy - 5); g.lineTo(sx, sy + 5);
+      } else {
+        g.save();
+        g.translate(sx, sy);
+        g.transform(...roundTipScreenAxes(tip, h.session.view.matrix()));
+        g.arc(0, 0, tip.half, 0, Math.PI * 2);
+        g.restore();
+      }
+      g.lineWidth = 3;
+      g.strokeStyle = 'rgba(0,0,0,0.8)';
+      g.stroke();
+      g.lineWidth = 1;
+      g.strokeStyle = 'rgba(255,255,255,0.9)';
+      g.stroke();
+      g.restore();
+      return;
+    }
     g.save();
     g.translate(sx, sy);
     g.rotate((b.angle * Math.PI) / 180 * -1 + h.session.view.rotation);

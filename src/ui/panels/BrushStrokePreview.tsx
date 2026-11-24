@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { DabEmitter, dabBounds, dabCoverage, makeTipSampler, type Dab } from '../../brush/engine';
 import { BRUSH_SIZE_MAX, clampBrushHardness, clampBrushSize } from '../../brush/controls';
+import { roundTip, usesComputedRoundTip, type RoundTip } from '../../brush/roundTip';
 import { intersect } from '../../image-engine/rect';
 import type { BrushSettings } from '../../tools/toolTypes';
 
@@ -35,12 +36,14 @@ export function BrushStrokePreview({ brush }: { brush: BrushSettings }) {
         if (style.airbrush && i % 4 === 0) dabs.push(...emitter.repeat());
       }
       dabs.push(...emitter.end(sample(32)));
-      const visible: { dab: Dab; area: ReturnType<typeof dabBounds> }[] = [];
+      const computed = usesComputedRoundTip(style);
+      const visible: { dab: Dab; area: ReturnType<typeof dabBounds>; profile?: RoundTip }[] = [];
       let largest = 1;
       for (const dab of dabs) {
-        const area = intersect(bounds, dabBounds(dab));
+        const profile = computed ? roundTip(dab.radius, dab.roundness, dab.angle, style.hardness) : undefined;
+        const area = intersect(bounds, dabBounds(dab, profile));
         if (!area.w || !area.h) continue;
-        visible.push({ dab, area });
+        visible.push({ dab, area, profile });
         largest = Math.max(largest, area.w * area.h);
       }
       // Sample across the whole stroke at dense spacing. Each sample represents its group of
@@ -52,8 +55,8 @@ export function BrushStrokePreview({ brush }: { brush: BrushSettings }) {
         const first = Math.floor(i * visible.length / samples);
         const end = Math.floor((i + 1) * visible.length / samples);
         const represented = end - first;
-        const { dab, area } = visible[Math.floor((first + end - 1) / 2)];
-        const coverage = dabCoverage(dab, area, style, tip);
+        const { dab, area, profile } = visible[Math.floor((first + end - 1) / 2)];
+        const coverage = dabCoverage(dab, area, style, tip, undefined, profile);
         for (let y = 0; y < area.h; y++) {
           for (let x = 0; x < area.w; x++) {
             const k = (area.y + y) * w + area.x + x;

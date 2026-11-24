@@ -12,6 +12,7 @@
 import type { BrushSettings } from '../tools/toolTypes';
 import type { Rect } from '../image-engine/rect';
 import { roundOut } from '../image-engine/rect';
+import { roundFalloff, roundTipBounds, type RoundTip } from './roundTip';
 
 export interface InputSample {
   x: number;
@@ -181,7 +182,24 @@ export class DabEmitter {
 // ---------------------------------------------------------------------------------------------
 // Dab coverage
 // ---------------------------------------------------------------------------------------------
-export function dabBounds(d: Dab): Rect {
+export const MAX_DAB_REGION_PIXELS = 1 << 20;
+
+export function* dabRegions(r: Rect): Iterable<Rect> {
+  if (r.w <= 0 || r.h <= 0) return;
+  if (r.w * r.h <= MAX_DAB_REGION_PIXELS) {
+    yield r;
+    return;
+  }
+  const edge = Math.sqrt(MAX_DAB_REGION_PIXELS);
+  for (let y = 0; y < r.h; y += edge) {
+    for (let x = 0; x < r.w; x += edge) {
+      yield { x: r.x + x, y: r.y + y, w: Math.min(edge, r.w - x), h: Math.min(edge, r.h - y) };
+    }
+  }
+}
+
+export function dabBounds(d: Dab, profile?: RoundTip): Rect {
+  if (profile) return roundTipBounds(d.x, d.y, profile);
   const r = d.radius + 1.5;
   return roundOut(d.x - r, d.y - r, d.x + r, d.y + r);
 }
@@ -246,8 +264,9 @@ export function makeTipSampler(b: BrushSettings): TipSampler | null {
 }
 
 /** Dab coverage for rect `r` (document px). */
-export function dabCoverage(d: Dab, r: Rect, b: BrushSettings, tip: TipSampler | null, out?: Float32Array): Float32Array {
+export function dabCoverage(d: Dab, r: Rect, b: BrushSettings, tip: TipSampler | null, out?: Float32Array, profile?: RoundTip): Float32Array {
   const cov = out && out.length >= r.w * r.h ? out : new Float32Array(r.w * r.h);
+  if (profile) return computedCoverage(d, r, b, cov, profile);
   const cos = Math.cos(-d.angle), sin = Math.sin(-d.angle);
   const R = Math.max(0.25, d.radius);
   const invR = 1 / R;
@@ -280,6 +299,67 @@ export function dabCoverage(d: Dab, r: Rect, b: BrushSettings, tip: TipSampler |
       }
       if (c > 0 && texOn) c *= 1 - b.textureDepth * (1 - textureValue(b.texture, r.x + x, r.y + y, b.textureScale));
       cov[y * r.w + x] = c;
+    }
+  }
+  return cov;
+}
+
+const subsamples = [-0.375, -0.125, 0.125, 0.375];
+
+function computedCoverage(d: Dab, r: Rect, b: BrushSettings, cov: Float32Array, profile: RoundTip): Float32Array {
+  const { sizeRatio, cos, sin, core, shoulder, outer, subpixel } = profile;
+  const outer2 = outer * outer;
+  const core2 = core * core;
+  const circle = sizeRatio === 1;
+  const textured = b.texture !== 'none';
+  if (circle && !subpixel && !textured && core === 0) {
+    cov.fill(0, 0, r.w * r.h);
+    const scale = 1 / (64 * shoulder * shoulder);
+    const zeroX = d.x - r.x - 0.5;
+    for (let y = 0; y < r.h; y++) {
+      const dy = r.y + y + 0.5 - d.y;
+      const dy2 = dy * dy;
+      if (dy2 >= outer2) continue;
+      const width = Math.sqrt(outer2 - dy2);
+      const start = Math.max(0, Math.floor(zeroX - width) + 1);
+      const end = Math.min(r.w, Math.ceil(zeroX + width));
+      const row = y * r.w;
+      for (let x = start; x < end; x++) {
+        const dx = x - zeroX;
+        // With a zero-radius core, square distance can feed the same polynomial directly.
+        let alpha = 1 - (dx * dx + dy2) * scale;
+        alpha *= alpha;
+        alpha *= alpha;
+        alpha *= alpha;
+        alpha *= alpha;
+        alpha *= alpha;
+        cov[row + x] = alpha * alpha;
+      }
+    }
+    return cov;
+  }
+  for (let y = 0; y < r.h; y++) {
+    const dy = r.y + y + 0.5 - d.y;
+    for (let x = 0; x < r.w; x++) {
+      const dx = r.x + x + 0.5 - d.x;
+      const u = circle ? dx : (cos * dx + sin * dy) * sizeRatio;
+      const v = circle ? dy : cos * dy - sin * dx;
+      const squared = u * u + v * v;
+      let alpha = 0;
+      if (squared < outer2) {
+        if (subpixel) {
+          for (const sy of subsamples) {
+            for (const sx of subsamples) {
+              const su = u + (circle ? sx : (cos * sx + sin * sy) * sizeRatio);
+              const sv = v + (circle ? sy : cos * sy - sin * sx);
+              alpha += roundFalloff(Math.sqrt(su * su + sv * sv), core, shoulder);
+            }
+          }
+          alpha /= 16;
+        } else alpha = squared <= core2 ? 1 : roundFalloff(Math.sqrt(squared), core, shoulder);
+        if (textured) alpha *= 1 - b.textureDepth * (1 - textureValue(b.texture, r.x + x, r.y + y, b.textureScale));
+      }
+      cov[y * r.w + x] = alpha;
     }
   }
   return cov;

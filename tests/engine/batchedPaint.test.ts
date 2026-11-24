@@ -3,7 +3,8 @@ import { createHash } from 'node:crypto';
 import { afterEach, expect, it, vi } from 'vitest';
 import { PaintOp } from '../../src/brush/paintOps';
 import { BatchedPaintOp } from '../../src/brush/batchedPaintOp';
-import { DabEmitter, dabBounds, dabCoverage, type Dab } from '../../src/brush/engine';
+import { DabEmitter, dabBounds, dabCoverage, dabRegions, type Dab } from '../../src/brush/engine';
+import { roundTip, roundTipHitsRect } from '../../src/brush/roundTip';
 import { defaultBrush } from '../../src/tools/toolTypes';
 import { TiledRaster } from '../../src/image-engine/tiledRaster';
 import { newDoc, add } from '../helpers/build';
@@ -60,4 +61,67 @@ it('RGBA8 erasing avoids repeated RGBA float reads/writes while preserving nativ
  const oldReads=vi.spyOn(oldOriginal,'readFloat'),oldWrites=vi.spyOn(ref,'writeFloat'),reads=vi.spyOn(original,'readFloat'),writes=vi.spyOn(r,'writeFloat');
  next.beginBatch();for(let i=0;i<10;i++){const d:Dab={x:100+i,y:100,radius:15,roundness:1,angle:0,flow:.13,opacity:.41,pressure:1},rect=dabBounds(d),cov=new Float32Array(rect.w*rect.h).fill(.33);old.apply(d,cov,rect);next.apply(d,cov,rect);}next.endBatch();
  expect(oldReads).toHaveBeenCalledTimes(10);expect(oldWrites).toHaveBeenCalledTimes(10);expect(reads).not.toHaveBeenCalled();expect(writes).not.toHaveBeenCalled();expect(pixels(r)).toBe(pixels(ref));
+});
+
+it('split soft paint reweights earlier coverage in a corner outside a later tip', () => {
+  const doc = newDoc(1700, 1700);
+  const layer = createPixelLayer('pixels', 8);
+  add(doc, layer);
+  const session = editor.addDocument(doc);
+  session.setActive(layer.id);
+  const b = defaultBrush();
+  const brush = { ...b, size: 640, hardness: 0, flow: 1, opacity: 1, smoothing: 0,
+    dynamics: { ...b.dynamics, sizePressure: true, minSize: 0, opacityPressure: true } };
+  useApp.setState({ brush, fg: color });
+  const h: ToolHost = { editor, session, redraw() {}, setCursor() {}, viewportSize: () => ({ w: 1200, h: 950 }) };
+  const tool = new PaintTool('brush', 'brush');
+  const early = { x: 1275.5, y: 1275.5, radius: 80, angle: 0, roundness: 1, flow: 1, pressure: .25, opacity: .25 };
+  const later = { ...early, x: 750.5, y: 750.5, radius: 320, opacity: .8, pressure: 1 };
+  const sampleRect = { x: 1273, y: 1273, w: 5, h: 5 };
+  const profile = roundTip(later.radius, 1, 0, 0);
+  const corner = [...dabRegions(dabBounds(later, profile))].find(r =>
+    early.x >= r.x && early.x < r.x + r.w && early.y >= r.y && early.y < r.y + r.h)!;
+  expect(roundTipHitsRect(later.x, later.y, profile, corner)).toBe(false);
+
+  const raster = new TiledRaster(4, 8);
+  const oracle = new PaintOp({ target: { raster, x: 0, y: 0, channels: 4 },
+    original: raster.clone(), selection: null, canvas: doc.bounds, lockAlpha: false }, color, 'normal', false, color);
+  for (const d of [early, later]) {
+    const tip = roundTip(d.radius, 1, 0, 0);
+    const r = dabBounds(d, tip);
+    oracle.apply(d, dabCoverage(d, r, brush, null, undefined, tip), r);
+  }
+  tool.down(h, { ...point(early.x), y: early.y, sy: early.y, pressure: early.pressure });
+  expect(layer.raster.readFloat({ x: 1275, y: 1275, w: 1, h: 1 })[3]).toBeCloseTo(.25, 2);
+  tool['applyDabs'](h, [later]);
+  expect(layer.raster.readFloat({ x: 1275, y: 1275, w: 1, h: 1 })[3]).toBeCloseTo(.8, 2);
+  expect(layer.raster.readPixels(sampleRect)).toEqual(raster.readPixels(sampleRect));
+  tool.cancel(h);
+});
+
+it('keeps soft pixels across tiles through undo, redo and native reopen, including the uncropped halo', async () => {
+  const doc = newDoc(320, 256);
+  const layer = createPixelLayer('paint', 8);
+  add(doc, layer);
+  const session = editor.addDocument(doc);
+  session.setActive(layer.id);
+  useApp.setState({ brush: { ...defaultBrush(), size: 48, hardness: 0, smoothing: 0, flow: 1 }, fg: color });
+  const host: ToolHost = { editor, session, redraw() {}, setCursor() {}, viewportSize: () => ({ w: 500, h: 350 }) };
+  const brush = new PaintTool('brush', 'brush');
+  const p = (x: number) => ({ ...point(x), pointerType: 'mouse', y: 160.5, sy: 160.5, pressure: 1 });
+  brush.down(host, p(242.5));
+  brush.moveBatch(host, [p(255.5), p(277.5), p(318.5)]);
+  await brush.up(host, { ...p(318.5), buttons: 0 });
+  const r = { x: 198, y: 120, w: 165, h: 86 };
+  const full = layer.raster.readPixels(r);
+  const outer = { x: 343, y: 160, w: 1, h: 1 };
+  expect(layer.raster.readFloat(outer)[3]).toBeGreaterThan(0.02);
+  expect(session.history.index).toBe(1);
+  expect(session.history.undo()).toBe(true);
+  expect(layer.raster.readFloat(outer)[3]).toBe(0);
+  expect(session.history.redo()).toBe(true);
+  expect(layer.raster.readPixels(r)).toEqual(full);
+  const reopened = decodeNative(encodeNative(doc)).doc.getLayer(layer.id)!;
+  if (reopened.kind !== 'pixel') throw Error('Missing pixel layer');
+  expect(reopened.raster.readPixels(r)).toEqual(full);
 });

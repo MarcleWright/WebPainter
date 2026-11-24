@@ -9,6 +9,7 @@ import { BrushSettings, BRUSH_PRESETS, TOOLS, ToolId, defaultBrush } from '../..
 import { BRUSH_HARDNESS_MAX_PERCENT, BRUSH_SIZE_MAX, BRUSH_SIZE_MIN } from '../../brush/controls';
 import { BrushStrokePreview } from './BrushStrokePreview';
 import { dabCoverage, makeTipSampler } from '../../brush/engine';
+import { roundTip, usesComputedRoundTip } from '../../brush/roundTip';
 import { macros } from '../../app/macros';
 import { Icon } from '../icons';
 import { platform } from '../../app/platform/platform';
@@ -37,7 +38,8 @@ function BrushPreview({ b, w = 60, h = 34 }: { b: BrushSettings; w?: number; h?:
     for (let i = 0; i < n; i++) {
       const t = i / (n - 1);
       const d = { x: 6 + t * (w - 12), y: h / 2 + Math.sin(t * Math.PI * 2) * (h / 6), radius: (bb.size / 2) * (0.5 + 0.5 * Math.sin(t * Math.PI)), angle: (bb.angle * Math.PI) / 180, roundness: bb.roundness, flow: bb.flow, opacity: 1, pressure: 1 };
-      const cov = dabCoverage(d, { x: 0, y: 0, w, h }, bb, tip);
+      const profile = usesComputedRoundTip(bb) ? roundTip(d.radius, d.roundness, d.angle, bb.hardness) : undefined;
+      const cov = dabCoverage(d, { x: 0, y: 0, w, h }, bb, tip, undefined, profile);
       for (let k = 0; k < acc.length; k++) acc[k] = acc[k] + (1 - acc[k]) * cov[k] * bb.flow;
     }
     for (let k = 0; k < acc.length; k++) { img.data[k * 4] = img.data[k * 4 + 1] = img.data[k * 4 + 2] = 230; img.data[k * 4 + 3] = acc[k] * 255; }

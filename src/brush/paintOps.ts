@@ -30,15 +30,18 @@ export abstract class StrokeOp {
   dirty: Rect | null = null;
   constructor(protected ctx: StrokeContext) {}
 
+  clipDab(r: Rect): Rect {
+    return this.ctx.target.channels === 1 || this.ctx.selection ? intersect(r, this.ctx.canvas) : r;
+  }
+
   /** Applies a dab whose coverage `cov` covers document rect `r`. */
   apply(d: Dab, cov: Float32Array, r: Rect): void {
     // Clip to canvas for selection-driven targets; layers may extend beyond the canvas.
-    let rr = r;
-    if (this.ctx.target.channels === 1 || this.ctx.selection) rr = intersect(r, expand(this.ctx.canvas, 0));
+    const rr = this.clipDab(r);
     if (isEmpty(rr)) return;
     const c = rr === r ? cov : subCov(cov, r, rr);
     const sel = this.ctx.selection && !this.ctx.selection.isEmpty() ? this.ctx.selection.read(rr) : null;
-    if (sel) for (let i = 0; i < c.length; i++) c[i] *= sel[i];
+    if (sel) for (let i = 0; i < rr.w * rr.h; i++) c[i] *= sel[i];
     this.dab(d, c, rr);
     this.dirty = union(this.dirty, rr);
   }
@@ -62,12 +65,15 @@ function subCov(cov: Float32Array, r: Rect, sub: Rect): Float32Array {
 /** Brush / pencil / eraser (and painting into masks, channels, quick mask). */
 export class PaintOp extends StrokeOp {
   private stroke = new TiledRaster(1, 32, 0);
+  private paintScratch = new Float32Array(0);
+  private coverageScratch = new Float32Array(0);
   constructor(
     ctx: StrokeContext,
     private color: RGB,
     private mode: BlendMode,
     private erase: boolean,
     private eraseColor: RGB,
+    private reuseScratch = false,
   ) {
     super(ctx);
   }
@@ -75,9 +81,13 @@ export class PaintOp extends StrokeOp {
   protected dab(d: Dab, cov: Float32Array, r: Rect): void {
     const lr = this.local(r);
     const t = this.ctx.target;
-    const orig = this.ctx.original.readFloat(lr);
-    const S = this.stroke.readFloat(lr);
     const n = r.w * r.h;
+    if (this.reuseScratch && this.coverageScratch.length < n) {
+      this.paintScratch = new Float32Array(n * t.channels);
+      this.coverageScratch = new Float32Array(n);
+    }
+    const orig = this.ctx.original.readFloat(lr, 0, this.reuseScratch ? this.paintScratch : undefined);
+    const S = this.stroke.readFloat(lr, 0, this.reuseScratch ? this.coverageScratch : undefined);
     for (let i = 0; i < n; i++) {
       const c = cov[i] * d.flow;
       if (c > 0) S[i] = S[i] + (1 - S[i]) * c;
