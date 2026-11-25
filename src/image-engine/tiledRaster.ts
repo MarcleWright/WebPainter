@@ -8,7 +8,7 @@
  *    for free (only tiles modified after a snapshot are duplicated).
  *  - Bit depth aware: 8-bit (Uint8ClampedArray), 16-bit (Uint16Array), 32-bit float (Float32Array).
  *  - Pyramid: lazily built, cached mip levels (2× box reduction, premultiplied) used for
- *    zoomed-out viewport rendering. Cache entries are validated by child identity, so edits
+ *    zoomed-out viewport rendering. Cache entries are validated by child identity and revision, so edits
  *    invalidate exactly the affected pyramid branches.
  */
 import { allocPixels, BitDepth, fromFloat, maxValue, PixelArray, toFloat } from './pixels';
@@ -82,6 +82,8 @@ interface MipEntry {
   src: (Tile | MipEntry | undefined)[];
   /** Revisions of `src` when this entry was built (in-place edits change them, not identity). */
   srcRev: number[];
+  /** Fill used for missing children. */
+  fill: number;
   /** Unique per build. */
   rev: number;
 }
@@ -425,23 +427,40 @@ export class TiledRaster {
       cache.delete(k);
       return undefined;
     }
-    const hit = cache.get(k);
-    const kids0 = [c0, c1, c2, c3];
-    if (hit && kids0.every((c, i) => hit.src[i] === c && hit.srcRev[i] === (c?.rev ?? -1))) return hit;
-    const data = allocPixels(this.depth, this.tileLength);
-    const fillRaw = this.fill * maxValue(this.depth);
     const kids = [c0, c1, c2, c3];
+    const hit = cache.get(k);
+    const fill = this.fill;
+    if (hit && Object.is(hit.fill, fill) && kids.every((kid, q) =>
+      hit.src[q] === kid && hit.srcRev[q] === (kid?.rev ?? -1))) return hit;
+
+    let unchanged = 0;
+    if (hit && this.channels === 4 && this.depth === 8 && fill === 0 && hit.fill === 0) {
+      for (let q = 0; q < 4; q++) {
+        const kid = kids[q];
+        if (kid && hit.src[q] === kid && hit.srcRev[q] === kid.rev) unchanged |= 1 << q;
+      }
+    }
+    // One native copy avoids allocating a typed-array view for each unchanged row.
+    const data = hit && unchanged ? hit.data.slice() : allocPixels(this.depth, this.tileLength);
+    const fillRaw = fill * maxValue(this.depth);
     for (let q = 0; q < 4; q++) {
+      if (unchanged & (1 << q)) continue;
       const ox = (q & 1) * (TS / 2);
       const oy = (q >> 1) * (TS / 2);
       const kid = kids[q];
       if (!kid) {
-        if (fillRaw !== 0) for (let y = 0; y < TS / 2; y++) data.fill(fillRaw, ((oy + y) * TS + ox) * this.channels, ((oy + y) * TS + ox + TS / 2) * this.channels);
+        // A removed child can leave nonzero pixels in a copied buffer.
+        if ((unchanged && hit?.src[q]) || fillRaw !== 0) {
+          for (let y = 0; y < TS / 2; y++) {
+            const start = ((oy + y) * TS + ox) * this.channels;
+            data.fill(fillRaw, start, start + (TS / 2) * this.channels);
+          }
+        }
         continue;
       }
       downsampleQuadrant(kid.data, data, ox, oy, this.channels, this.depth);
     }
-    const e: MipEntry = { data, src: kids, srcRev: kids.map((c) => c?.rev ?? -1), rev: nextGen() };
+    const e: MipEntry = { data, src: kids, srcRev: kids.map((c) => c?.rev ?? -1), fill, rev: nextGen() };
     cache.set(k, e);
     return e;
   }
