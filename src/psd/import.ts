@@ -61,6 +61,8 @@ export interface PsdImportOptions {
   memoryLimit?: number;
   /** CMYK → RGB converter factory (given the embedded CMYK profile). Defaults to LittleCMS when loaded. */
   cmykConverter?: (icc: Uint8Array | undefined) => CmykConverter | null;
+  /** Reserved for a fixed worker after its full RGB8 PSD allowlist preflight and filter. */
+  strictSavedDrawing?: { layered: boolean; txt2?: Txt2Text[] };
 }
 
 export interface PsdImportResult {
@@ -182,13 +184,15 @@ export function importPsd(bytes: Uint8Array, fileName: string, opts: PsdImportOp
     throw new PsdFormatError(`This file is not a valid Photoshop document or is damaged: ${(e as Error).message}`);
   }
   // Photoshop's document-level text data (settings EngineData does not hold, e.g. the kerning mode).
-  let txt2: Txt2Text[] | null = null;
+  const verifiedTxt2 = opts.strictSavedDrawing?.txt2;
+  let txt2: Txt2Text[] | null = opts.strictSavedDrawing ? verifiedTxt2 ?? [] : null;
   const txt2For = (index: number | undefined): Txt2Text | undefined => {
     if (txt2 === null) {
       txt2 = [];
       const blk = container.globalBlocks.find((b) => b.key === 'Txt2');
       if (blk) try { txt2 = txt2Texts(parseTxt2(blk.data)); } catch { /* unreadable: EngineData only */ }
     }
+    if (verifiedTxt2 && (index === undefined || !verifiedTxt2[index])) throw new PsdFormatError('Text index does not resolve in verified Txt2');
     return index === undefined ? undefined : txt2[index];
   };
   const depth = (container.depth === 1 ? 8 : container.depth) as BitDepth;
@@ -240,6 +244,7 @@ export function importPsd(bytes: Uint8Array, fileName: string, opts: PsdImportOp
   try {
     psd = readPsd(bytes, baseOpts);
   } catch (e) {
+    if (opts.strictSavedDrawing) throw e;
     warnings.push(`Layer data could not be fully decoded (${(e as Error).message}); retrying with the composite image only.`);
     try {
       psd = readPsd(bytes, { ...baseOpts, skipLayerImageData: true });
@@ -295,7 +300,7 @@ export function importPsd(bytes: Uint8Array, fileName: string, opts: PsdImportOp
   // Guides / grid
   const gg = psd.imageResources?.gridAndGuidesInformation;
   if (gg?.guides) doc.guides = gg.guides.map((g) => ({ id: newId('guide'), orientation: g.direction === 'horizontal' ? 'horizontal' : 'vertical', position: g.location }));
-  if (gg?.grid?.horizontal) doc.grid.spacing = Math.max(1, gg.grid.horizontal);
+  if (!opts.strictSavedDrawing && gg?.grid?.horizontal) doc.grid.spacing = Math.max(1, gg.grid.horizontal);
   const unit = res?.widthUnit;
   doc.rulerUnit = unit === 'Centimeters' ? 'cm' : unit === 'Inches' ? 'in' : unit === 'Points' ? 'pt' : unit === 'Picas' ? 'pica' : 'px';
   if (psd.imageResources?.globalAngle !== undefined) doc.globalLight.angle = psd.imageResources.globalAngle;
@@ -580,7 +585,8 @@ export function importPsd(bytes: Uint8Array, fileName: string, opts: PsdImportOp
     // Celenne decodes Gray / RGB-shaped composites itself: ag-psd takes the first extra channel as
     // transparency even when it is an alpha or spot channel.
     const nNames = psd.imageResources?.alphaChannelNames?.length ?? 0;
-    const composite = decodeFlatComposite(container, depth, nNames) ?? psd.imageData;
+    if (opts.strictSavedDrawing?.layered) throw new PsdFormatError('Validated layer records were not decoded');
+    const composite = opts.strictSavedDrawing ? psd.imageData : decodeFlatComposite(container, depth, nNames) ?? psd.imageData;
     const bg = createPixelLayer('Background', depth, rasterFromImageData(composite, depth));
     if (kContainer) {
       const kComposite = decodeFlatComposite(kContainer, depth, nNames) ?? psdK?.imageData;
@@ -626,7 +632,7 @@ export function importPsd(bytes: Uint8Array, fileName: string, opts: PsdImportOp
   try {
     const colorChannels = multichannel ? 0 : container.colorMode === 4 ? 4 : container.colorMode === 1 || container.colorMode === 0 || container.colorMode === 2 || container.colorMode === 8 ? 1 : 3;
     const extra = container.channels - colorChannels;
-    if (extra > 0) {
+    if (extra > 0 && !opts.strictSavedDrawing) {
       const names = psd.imageResources?.alphaChannelNames ?? [];
       const planes = decodeMergedChannels(container);
       // The first extra channel is the composite transparency when flagged (negative layer

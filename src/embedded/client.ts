@@ -1,4 +1,10 @@
 export {NATIVE_CAPABILITIES} from './capabilities';
+export { PSD_IMPORT_MAX_INPUT_BYTES, PSD_IMPORT_MAX_NATIVE_BYTES, PSD_IMPORT_TIMEOUT_MS, PSD_IMPORT_WORKER_VERSION } from './psd-import-contract';
+export type { PsdImportErrorCode, PsdImportNotice, PsdImportRequest, PsdImportWorkerResult } from './psd-import-contract';
+
+export function createPsdImportWorker(): Worker {
+  return new Worker(new URL('./psd-import-worker.ts', import.meta.url), { type: 'module' });
+}
 /** Lazy core import: the iframe host must not instantiate a second inactive WP kernel. */
 export async function mountDirect(container: HTMLElement, host: HostPort): Promise<EmbeddedEditor> {
   return (await import('./mount')).mountDirect(container, host);

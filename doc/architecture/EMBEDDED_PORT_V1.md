@@ -1,5 +1,13 @@
 # Embedded Port v1 — 03A 实施边界
 
+## PSD 导入 Native 的 Worker（2026-11-27）
+
+固定包 `client.js` 的 `createPsdImportWorker()` 创建一个单任务 Worker。宿主在读取前核对 `PSD_IMPORT_MAX_INPUT_BYTES`（128 MiB），再按 `PSD_IMPORT_WORKER_VERSION` 转移 PSD 字节。成功回执包含 Native 1 字节、尺寸、Native ID、两个 SHA-256 和结构化兼容提示。宿主拥有 75 秒截止、取消、兼容确认与正式发布。
+
+PSD v1 RGB8 只允许 RAW 或 PackBits RLE。预检校验每个分区、展开行、图层、蒙版和元数据。图层和用户蒙版稠密成本上限 160 MiB，Native tile 和输出各最多 80 MiB。画板面积最多 4096²、每边最多 8192，最多 16 个逻辑层和 8 层嵌套组。元数据最多 4 MiB、512 块，单个文字或描述符 1 MiB，文字累计 16000 项及令牌。TySh 描述符/EngineData 深度限 16，Txt2 限 24，字符串最多 64 KiB。
+
+分层文件保留可编辑模型，合并区预检后省略。结构确认为无层的 RGB3 文件导入一个像素层，并发出对应提示。支持标准图层和组、普通像素及矢量蒙版、Curves、横排点文字及段落文字。参考线保留位置及方向，导入画板使用 Native 默认网格，源网格随兼容告知省略。普通背景允许四个可映射锁定位。已核验的 Photoshop 默认蒙版记录和矢量生成栅格缓存按各自合同处理。已知预览及来源元数据用分类提示告知，未获支持的渲染数据明确拒绝。导入采用原 mapper 的严格入口，独立 WebPainter 的 PSD 打开和编辑操作沿原入口。
+
 ## 已保存 Native 的 PSD 导出 Worker（2026-11-27）
 
 固定包 `client.js` 的 `createSavedNativePsdWorker()` 创建一个专用 Worker。宿主读取已确认保存的 Native 1 快照，核对版本后转移独占输入缓冲，并发送 `SAVED_NATIVE_PSD_WORKER_VERSION`、`expectedNativeId` 和小写 SHA-256 `expectedSourceHash`。Worker 在解码前核对文件、哈希、身份和尺寸，在合成前按图层及蒙版的实际外接框累计稠密分配。Native 输入上限为 80 MiB，稠密图层及蒙版成本上限为 72 MiB，原尺寸合成成本另计，PSD 上限为 144 MiB。画板面积最多 4096²，总计 16 个图层，画板及外接框的每边最多 8192。宿主负责并发与 75 秒截止时间，在取消、超时及其他终态释放 Worker。
