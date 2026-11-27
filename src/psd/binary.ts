@@ -97,4 +97,26 @@ export class Writer {
   result(): Uint8Array {
     return this.buf.slice(0, this.offset);
   }
+  finishExact(): Uint8Array {
+    if (this.offset !== this.buf.length) throw new PsdFormatError('Serialized PSD length changed after sizing');
+    return this.buf;
+  }
+}
+
+/** Measures ordinary layer-section PSD output without copying channel and composite bytes. */
+export class SizingWriter extends Writer {
+  constructor() { super(1); }
+  override u8() { this.offset += 1; }
+  override u16() { this.offset += 2; }
+  override i16() { this.offset += 2; }
+  override u32() { this.offset += 4; }
+  override i32() { this.offset += 4; }
+  override bytes(bytes: Uint8Array) { this.offset += bytes.length; }
+  override zeros(n: number) { this.offset += n; }
+  override section(large: boolean, round: number, fn: () => void) {
+    this.len(0, large);
+    const start = this.offset;
+    fn();
+    this.offset = start + Math.ceil((this.offset - start) / round) * round;
+  }
 }

@@ -9,7 +9,7 @@
  * byte-exact, (2) read merged alpha channels and saved paths, and (3) post-process written
  * files (inject preserved blocks, ICC profile, alpha channels, 16/32-bit layer data).
  */
-import { PsdFormatError, Reader, Writer } from './binary';
+import { PsdFormatError, Reader, SizingWriter, Writer } from './binary';
 
 export interface ResourceBlock {
   sig: string;
@@ -262,9 +262,8 @@ function writeInfoBlock(w: Writer, b: InfoBlock, large: boolean, pad: number, ex
   w.zeros(padded - b.data.length);
 }
 
-export function serializeContainer(c: PsdContainer): Uint8Array {
+function writeContainer(w: Writer, c: PsdContainer) {
   const large = c.version === 2;
-  const w = new Writer(Math.max(1 << 20, c.imageData.length + 65536));
   w.sig('8BPS');
   w.u16(c.version);
   w.zeros(6);
@@ -302,6 +301,21 @@ export function serializeContainer(c: PsdContainer): Uint8Array {
   });
   w.u16(c.imageCompression);
   w.bytes(c.imageData);
+}
+
+export class PsdOutputSizeLimitError extends Error {}
+
+export function serializeContainer(c: PsdContainer, maximumOutputBytes?: number): Uint8Array {
+  if (maximumOutputBytes !== undefined && c.layerInfoLocation === 'section') {
+    const size = new SizingWriter();
+    writeContainer(size, c);
+    if (size.offset > maximumOutputBytes) throw new PsdOutputSizeLimitError('The encoded PSD exceeds the saved PSD output limit.');
+    const exact = new Writer(size.offset);
+    writeContainer(exact, c);
+    return exact.finishExact();
+  }
+  const w = new Writer(Math.max(1 << 20, c.imageData.length + 65536));
+  writeContainer(w, c);
   return w.result();
 }
 

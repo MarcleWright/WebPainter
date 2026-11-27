@@ -1,5 +1,13 @@
 # Embedded Port v1 — 03A 实施边界
 
+## 已保存 Native 的 PSD 导出 Worker（2026-11-27）
+
+固定包 `client.js` 的 `createSavedNativePsdWorker()` 创建一个专用 Worker。宿主读取已确认保存的 Native 1 快照，核对版本后转移独占输入缓冲，并发送 `SAVED_NATIVE_PSD_WORKER_VERSION`、`expectedNativeId` 和小写 SHA-256 `expectedSourceHash`。Worker 在解码前核对文件、哈希、身份和尺寸，在合成前按图层及蒙版的实际外接框累计稠密分配。Native 输入上限为 80 MiB，稠密图层及蒙版成本上限为 72 MiB，原尺寸合成成本另计，PSD 上限为 144 MiB。画板面积最多 4096²，总计 16 个图层，画板及外接框的每边最多 8192。宿主负责并发与 75 秒截止时间，在取消、超时及其他终态释放 Worker。
+
+成功消息转移一份完整的 RGB8 PSD v1 字节，带原始尺寸、源 Native ID/SHA-256、输出 SHA-256 和结构化兼容提示。标准转移包含图层、组、受支持的蒙版、Curves、横排可编辑文字及形状层的自定义矢量路径。有效 live line 以相同的自定义路径输出并给出提示。独立文档路径（命名、工作或剪切路径）触发文档级兼容错误。像素蒙版支持已链接状态，非链接像素蒙版和超出支持范围的绘画内容返回具名图层错误。任何失败均为完整终态，原生快照保持不变。
+
+Worker 使用既有 PSD exporter 与 Photoshop 后处理。已知尺寸的中间写入容量及最终 PSD 长度预算仅用于此路径。编辑器输出、组合端口和 Native 1 的调用方式沿用现有合同。
+
 ## 组合页面 Port 4 / Native 1 扩展（2026-11-18）
 
 `mountPage` 在同一编辑器实例上提供组合页面附加能力 `NEW_DOCUMENT_PICKER_VERSION = 1`。空文档态用 `showNewDocumentPicker` 显示共用 WP 预设和受限像素尺寸，立即确认请求已受理，浏览器随后渲染窗口。用户确认或取消经一次性回调交给宿主。宿主负责其 Artifact 和投影。主动撤销 picker ID 后，旧回调失效。独立 WP 和旧 `mountFrame`／`mountDirect` 保持原入口。

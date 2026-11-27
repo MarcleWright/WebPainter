@@ -71,3 +71,10 @@ export async function mountIframe(container: HTMLElement, host: HostPort, frameU
 /** Derived preview may outlive the editing iframe. No editor singleton is imported here. */
 export const NATIVE_PREVIEW_1024_VERSION=1 as const;
 export function createNativePreviewWorker():Worker{return new Worker(new URL('./checkpoint-worker.ts',import.meta.url),{type:'module'});}
+
+export { SAVED_NATIVE_PSD_WORKER_VERSION, SAVED_NATIVE_PSD_TIMEOUT_MS } from './saved-native-psd-contract';
+export type { SavedNativePsdRequest, SavedNativePsdResult, SavedNativePsdNotice, SavedNativePsdErrorCode } from './saved-native-psd-contract';
+/** Transfer one request. The host owns the 75-second deadline and terminates on settlement or cancellation. */
+export function createSavedNativePsdWorker(): Worker {
+  return new Worker(new URL('./saved-native-psd-worker.ts', import.meta.url), { type: 'module' });
+}

@@ -14,6 +14,7 @@ import { applyInkAppearance, hasInkAppearance } from '../rendering/inkView';
 import { encodeCurv, patchLevlChannel } from './adjustBlocks';
 import { isCmykDoc, isLabDoc, platesToRgb } from '../color/plates';
 import { writePsdUint8Array } from 'ag-psd';
+import { createWriter as createAgWriter, getWriterBufferNoCopy, writePsd as writeAgPsd } from 'ag-psd/dist/psdWriter';
 import { ensureAgPsd } from './agpsdSetup';
 import type * as Ag from 'ag-psd';
 import { zlibSync } from 'fflate';
@@ -54,6 +55,25 @@ export interface PsdExportOptions {
   invalidateText?: boolean;
   /** The save time written to EXIF (tests); defaults to now. */
   now?: Date;
+  /** Size the final ordinary PSD container and check its byte budget before allocating it. */
+  maximumOutputBytes?: number;
+  /** Planned initial capacity of the intermediate ag-psd writer. */
+  initialWriterBytes?: number;
+}
+
+/** Syntax shared by the exporter and hosts that must explain each compatible text downgrade. */
+export function psdTextCompatibilityNotes(layer: TextLayer) {
+  const notes: Array<{ codes: Array<'text-opentype' | 'text-variable-axis' | 'text-composer' | 'text-optical-margins' | 'text-missing-font'>; message: string }> = [];
+  const fontFeatures: typeof notes[number]['codes'] = [];
+  if (layer.text.runs.some(run => run.style.openTypeFeatures.length)) fontFeatures.push('text-opentype');
+  if (layer.text.runs.some(run => Object.keys(run.style.variationAxes ?? {}).length)) fontFeatures.push('text-variable-axis');
+  if (fontFeatures.length) notes.push({ codes: fontFeatures, message: `"${layer.name}": OpenType features and variable-font settings cannot be written to Photoshop's text data yet; Photoshop asks to update the text layers when opening.` });
+  const layout: typeof notes[number]['codes'] = [];
+  if (layer.text.paragraphs.some(paragraph => paragraph.style.composer === 'celenne')) layout.push('text-composer');
+  if (layer.text.paragraphs.some(paragraph => paragraph.style.opticalMargins)) layout.push('text-optical-margins');
+  if (layout.length) notes.push({ codes: layout, message: `"${layer.name}": laid out with Celenne's composer or optical margins. Photoshop lays this text out with its own Single-line composer, so its lines can break differently there. Celenne keeps the setting in the file for when it opens it again.` });
+  if (layer.missingFonts.length) notes.push({ codes: ['text-missing-font'], message: `"${layer.name}": missing font ${layer.missingFonts.join(', ')} — original font names are kept.` });
+  return notes;
 }
 
 /** Lists what cannot be written exactly, shown to the user before saving. */
@@ -69,13 +89,15 @@ export function analyzePsdExport(doc: CelenneDocument, opts: PsdExportOptions = 
   if (cm === 'indexed' || cm === 'bitmap') notes.push(`${cm === 'indexed' ? 'Indexed Color' : 'Bitmap'} files are flat: the document is saved as its single image layer${cm === 'indexed' ? ' with its color table' : ' at 1 bit per pixel'}.`);
   for (const l of doc.walk()) {
     if (l.kind === 'smartObject' && l.smartFilters.length) notes.push(`"${l.name}": Celenne smart filters are saved as the rendered result; the filter list is stored in Celenne metadata.`);
-    if (l.kind === 'text' && l.text.runs.some((r) => r.style.openTypeFeatures.length || Object.keys(r.style.variationAxes ?? {}).length)) notes.push(`"${l.name}": OpenType features and variable-font settings cannot be written to Photoshop's text data yet; Photoshop asks to update the text layers when opening.`);
-    if (l.kind === 'text' && l.text.paragraphs.some((p) => p.style.composer === 'celenne' || p.style.opticalMargins)) notes.push(`"${l.name}": laid out with Celenne's composer or optical margins. Photoshop lays this text out with its own Single-line composer, so its lines can break differently there. Celenne keeps the setting in the file for when it opens it again.`);
-    if (l.kind === 'text' && l.missingFonts.length) notes.push(`"${l.name}": missing font ${l.missingFonts.join(', ')} — original font names are kept.`);
+    if (l.kind === 'text') for (const note of psdTextCompatibilityNotes(l)) notes.push(note.message);
     if (l.effects?.patternOverlay && !doc.patterns.has(l.effects.patternOverlay.patternId)) notes.push(`"${l.name}": pattern overlay references a pattern that is not embedded.`);
   }
   if (doc.channels.some((c) => c.kind === 'spot')) notes.push('Spot channels are saved as alpha channels with spot display info.');
   return [...new Set(notes)];
+}
+
+export function psdPixelMaskBounds(mask: LayerMask, doc: Pick<CelenneDocument, 'width' | 'height'>): Rect | null {
+  return rasterContentBounds(mask.raster) ?? mask.raster.tileBounds() ?? (mask.raster.fill !== 1 ? { x: 0, y: 0, w: doc.width, h: doc.height } : null);
 }
 
 const LAYER_COLORS = new Set(['none', 'red', 'orange', 'yellow', 'green', 'blue', 'violet', 'gray']);
@@ -117,11 +139,6 @@ function encodeDeepChannel(data: PixelArray, w: number, h: number, stride: numbe
   return out;
 }
 
-interface Built {
-  ag: Ag.Layer;
-  layer: Layer;
-}
-
 export function exportPsd(doc: CelenneDocument, opts: PsdExportOptions = {}): Uint8Array {
   ensureAgPsd();
   const depth = doc.canvas.bitDepth;
@@ -152,7 +169,6 @@ export function exportPsd(doc: CelenneDocument, opts: PsdExportOptions = {}): Ui
   const engineData = (doc.psd.source as { engineData?: unknown } | undefined)?.engineData;
   const hasTxt2 = typeof engineData === 'string';
   let nextTextIndex = hasTxt2 ? txt2ObjectCount(fromBase64(engineData)) : 0;
-  const built: Built[] = [];
 
   const rasterPayload = (ag: Ag.Layer, raster: import('../image-engine/tiledRaster').TiledRaster, ox: number, oy: number) => {
     const b = rasterContentBounds(raster);
@@ -186,7 +202,7 @@ export function exportPsd(doc: CelenneDocument, opts: PsdExportOptions = {}): Ui
   const maskPayload = (ag: Ag.Layer, m: LayerMask) => {
     // A uniform mask still gets real bounds and pixels: Photoshop reads a mask with empty bounds
     // as "no mask", so an all-black (hide-all) mask would show the layer again.
-    const b: Rect | null = rasterContentBounds(m.raster) ?? m.raster.tileBounds() ?? (m.raster.fill !== 1 ? { x: 0, y: 0, w: doc.width, h: doc.height } : null);
+    const b = psdPixelMaskBounds(m, doc);
     const mask: Ag.LayerMaskData = {
       defaultColor: Math.round(m.raster.fill * 255),
       disabled: !m.enabled,
@@ -352,7 +368,6 @@ export function exportPsd(doc: CelenneDocument, opts: PsdExportOptions = {}): Ui
     if (l.vectorMask && l.kind !== 'shape') ag.vectorMask = { paths: pathToPsd(l.vectorMask.path), invert: l.vectorMask.invert, notLink: !l.vectorMask.linked, disable: !l.vectorMask.enabled };
     if (l.effects && hasAnyEffect(l.effects)) ag.effects = effectsToPsd(l.effects);
     else delete ag.effects;
-    built.push({ ag, layer: l });
     return ag;
   };
 
@@ -462,12 +477,24 @@ export function exportPsd(doc: CelenneDocument, opts: PsdExportOptions = {}): Ui
 
   progress(0.55, 'Writing layers');
   const bottom = doc.root.children[0];
-  const bytes = writePsdUint8Array(psd, {
+  const writerOptions = {
     psb: !!opts.psb,
     noBackground: !(bottom && bottom.name === 'Background' && bottom.locks.position),
     invalidateTextLayers: opts.invalidateText ?? textInvalidated,
     trimImageData: false,
-  });
+  };
+  let bytes: Uint8Array;
+  if (opts.initialWriterBytes !== undefined) {
+    const writer = createAgWriter(opts.initialWriterBytes);
+    writeAgPsd(writer, psd, writerOptions);
+    bytes = getWriterBufferNoCopy(writer);
+    // Post-processing reads the encoded sections, not ag-psd's temporary layer images.
+    writer.tempBuffer = undefined;
+    psd.children = undefined;
+    psd.imageData = undefined;
+  } else {
+    bytes = writePsdUint8Array(psd, writerOptions);
+  }
   progress(0.75, 'Preserving Photoshop data');
   const out = postProcess(doc, bytes, idMap, composite, opts);
   progress(1, 'Done');
@@ -676,8 +703,7 @@ function postProcess(doc: CelenneDocument, bytes: Uint8Array, idMap: Map<number,
     c.colorMode = 9;
     c.resources = c.resources.filter((r) => r.id !== 1039);
   }
-  void opts;
-  return serializeContainer(c);
+  return serializeContainer(c, opts.maximumOutputBytes);
 }
 
 /** A channel as a merged-image plane at the file's depth (channels may be 8 or 16-bit rasters). */
