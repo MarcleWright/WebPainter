@@ -16,6 +16,14 @@ PSD v1 RGB8 只允许 RAW 或 PackBits RLE。预检校验每个分区、展开�
 
 Worker 使用既有 PSD exporter 与 Photoshop 后处理。已知尺寸的中间写入容量及最终 PSD 长度预算仅用于此路径。编辑器输出、组合端口和 Native 1 的调用方式沿用现有合同。
 
+## 已保存 Native 的后台 PSD 文件编码（2026-11-28）
+
+固定包 manifest 的 `savedNativePsdBackend` 声明版本 `1` 和 `saved-native-psd-node-v1.mjs`。该文件与其他资产一并核对字节数、SHA-256 和 `bundleHash`。宿主从已经验证的固定包读取入口，独占复制到任务目录，再核对实际启动文件。使用 Node 22+ 或经验证的打包 Electron Node 模式启动，其参数顺序为 `--input <绝对路径> --output <绝对路径> --native-id <Native ID> --source-sha256 <小写 SHA-256>`。编码器直接使用纯 CPU RGB8 路径和已保存的文字资料。
+
+入口从同一有界读取取得哈希与解码字节。成功时独占创建并同步输出文件，stdout 发送一个版本化 JSON 行，包含 Native ID、源与 PSD SHA-256、画板尺寸、文件字节数及兼容提示。失败使用非零退出码及结构化错误回执。宿主保留临时文件所有权，等待进程退出、校验回执和落盘文件后交付，取消和超时时也等待进程退出再清理。任务进程、超时、并发和工作目录由宿主控制。
+
+后台试验包络为 160 MiB 输入、160 MiB 累积稠密分配、25,165,824 像素、单边 8192、16 层、320 MiB 输出及 90 秒截止。这些数值用于后台验证。浏览器 Worker、C2 PNG 和 PSD 导入沿既有版本和预算提供。
+
 ## 组合页面 Port 4 / Native 1 扩展（2026-11-18）
 
 `mountPage` 在同一编辑器实例上提供组合页面附加能力 `NEW_DOCUMENT_PICKER_VERSION = 1`。空文档态用 `showNewDocumentPicker` 显示共用 WP 预设和受限像素尺寸，立即确认请求已受理，浏览器随后渲染窗口。用户确认或取消经一次性回调交给宿主。宿主负责其 Artifact 和投影。主动撤销 picker ID 后，旧回调失效。独立 WP 和旧 `mountFrame`／`mountDirect` 保持原入口。

@@ -15,7 +15,14 @@ import {
   type SavedNativePsdErrorCode, type SavedNativePsdNotice, type SavedNativePsdRequest, type SavedNativePsdResult,
 } from './saved-native-psd-contract';
 
-const exportOptions = { psb: false, maximizeCompatibility: true, maximumOutputBytes: SAVED_NATIVE_PSD_MAX_OUTPUT_BYTES } as const;
+export type SavedNativePsdBudget = Readonly<{
+  inputBytes: number; outputBytes: number; denseBytes: number; axis: number; pixels: number; layers: number;
+}>;
+const browserBudget: SavedNativePsdBudget = {
+  inputBytes: SAVED_NATIVE_PSD_MAX_INPUT_BYTES, outputBytes: SAVED_NATIVE_PSD_MAX_OUTPUT_BYTES, denseBytes: SAVED_NATIVE_PSD_MAX_DENSE_BYTES,
+  axis: SAVED_NATIVE_PSD_MAX_AXIS, pixels: SAVED_NATIVE_PSD_MAX_PIXELS, layers: SAVED_NATIVE_PSD_MAX_LAYERS,
+};
+const exportOptions = { psb: false, maximizeCompatibility: true } as const;
 const packet = { kind: 'saved-native-psd-result', version: SAVED_NATIVE_PSD_WORKER_VERSION } as const;
 
 class SavedPsdError extends Error {
@@ -43,7 +50,7 @@ function assertDefaultBlending(layer: Layer) {
 }
 
 /** Runs before the exporter reads any dense raster and edits only the temporary decoded document. */
-function prepareDocument(doc: CelenneDocument) {
+function prepareDocument(doc: CelenneDocument, budget: SavedNativePsdBudget) {
   if (doc.canvas.colorMode !== 'rgb' || doc.canvas.bitDepth !== 8 || doc.channels.length || doc.patterns.size ||
       doc.smartSources.size || doc.slices.length || Object.keys(doc.psd).length)
     unsupported('Only Native v1 RGB8 drawings without extra PSD preservation data are supported.');
@@ -67,10 +74,10 @@ function prepareDocument(doc: CelenneDocument) {
     const { x: left, y: top, w, h } = bounds;
     const pixels = w * h;
     if (![x + left, y + top, x + left + w, y + top + h, w, h, pixels].every(Number.isSafeInteger) ||
-        w < 1 || h < 1 || w > SAVED_NATIVE_PSD_MAX_AXIS || h > SAVED_NATIVE_PSD_MAX_AXIS || pixels > SAVED_NATIVE_PSD_MAX_PIXELS)
+        w < 1 || h < 1 || w > budget.axis || h > budget.axis || pixels > budget.pixels)
       limit('A layer or mask bounding box exceeds the saved PSD limits.', layer);
     denseBytes += pixels * bytesPerPixel;
-    if (!Number.isSafeInteger(denseBytes + compositeBytes) || denseBytes > SAVED_NATIVE_PSD_MAX_DENSE_BYTES)
+    if (!Number.isSafeInteger(denseBytes + compositeBytes) || denseBytes > budget.denseBytes)
       limit('The cumulative dense layer and mask data exceeds the saved PSD limit.', layer);
   };
   for (const layer of doc.walk()) {
@@ -142,46 +149,53 @@ async function sha(bytes: Uint8Array) {
   return Array.from(new Uint8Array(digest), value => value.toString(16).padStart(2, '0')).join('');
 }
 
-async function decodeRequest(request: SavedNativePsdRequest) {
+type HashBytes = (bytes: Uint8Array) => string | Promise<string>;
+
+async function decodeRequest(request: SavedNativePsdRequest, budget: SavedNativePsdBudget, hashBytes: HashBytes) {
   if (!request || request.kind !== 'saved-native-psd' || request.version !== SAVED_NATIVE_PSD_WORKER_VERSION ||
       !(request.native instanceof Uint8Array) || !request.native.byteLength || typeof request.expectedNativeId !== 'string' ||
       !request.expectedNativeId || request.expectedNativeId.length > 256 || typeof request.expectedSourceHash !== 'string' ||
       !/^[a-f0-9]{64}$/.test(request.expectedSourceHash))
     throw new SavedPsdError('invalid-native', 'The saved PSD request is invalid.');
-  if (request.native.byteLength > SAVED_NATIVE_PSD_MAX_INPUT_BYTES) limit('The Native file exceeds the saved PSD input limit.');
-  const sourceHash = await sha(request.native);
+  if (request.native.byteLength > budget.inputBytes) limit('The Native file exceeds the saved PSD input limit.');
+  const sourceHash = await hashBytes(request.native);
   if (sourceHash !== request.expectedSourceHash) throw new SavedPsdError('invalid-native', 'The Native file SHA-256 has changed.');
   let summary: ReturnType<typeof inspectNative>, document: CelenneDocument;
   try { summary = inspectNative(request.native); }
   catch { throw new SavedPsdError('invalid-native', 'The saved data is not a supported Native v1 drawing.'); }
   if (summary.id !== request.expectedNativeId) throw new SavedPsdError('invalid-native', 'The Native document identity has changed.');
-  if (summary.width > SAVED_NATIVE_PSD_MAX_AXIS || summary.height > SAVED_NATIVE_PSD_MAX_AXIS ||
-      summary.width * summary.height > SAVED_NATIVE_PSD_MAX_PIXELS || summary.layerCount > SAVED_NATIVE_PSD_MAX_LAYERS)
+  if (summary.width > budget.axis || summary.height > budget.axis ||
+      summary.width * summary.height > budget.pixels || summary.layerCount > budget.layers)
     limit('The Native document exceeds the saved PSD size or layer limit.');
   try { document = decodeNative(request.native).doc; }
   catch { throw new SavedPsdError('invalid-native', 'The saved Native document could not be decoded.'); }
   return { document, summary, sourceHash };
 }
 
-async function encodeDocument({ document, summary, sourceHash }: Awaited<ReturnType<typeof decodeRequest>>): Promise<SavedNativePsdResult> {
-  const { notices, denseBytes, compositeBytes } = prepareDocument(document);
+async function encodeDocument({ document, summary, sourceHash }: Awaited<ReturnType<typeof decodeRequest>>, budget: SavedNativePsdBudget, hashBytes: HashBytes): Promise<SavedNativePsdResult> {
+  const { notices, denseBytes, compositeBytes } = prepareDocument(document, budget);
   // Include row encoding and metadata headroom; this is a capacity hint, not an output bound.
-  const initialWriterBytes = Math.min(SAVED_NATIVE_PSD_MAX_OUTPUT_BYTES, denseBytes + compositeBytes + 8 * 1024 * 1024);
-  const psd = exportPsd(document, { ...exportOptions, initialWriterBytes });
-  if (psd.byteLength > SAVED_NATIVE_PSD_MAX_OUTPUT_BYTES) limit('The encoded PSD exceeds the saved PSD output limit.');
+  const initialWriterBytes = Math.min(budget.outputBytes, denseBytes + compositeBytes + 8 * 1024 * 1024);
+  const psd = exportPsd(document, { ...exportOptions, maximumOutputBytes: budget.outputBytes, initialWriterBytes });
+  if (psd.byteLength > budget.outputBytes) limit('The encoded PSD exceeds the saved PSD output limit.');
   if (psd.byteLength < 26) throw new SavedPsdError('conversion-failed', 'The PSD exporter returned incomplete bytes.');
   const header = new DataView(psd.buffer, psd.byteOffset, psd.byteLength);
   if (header.getUint32(0) !== 0x38425053 || header.getUint16(4) !== 1 || header.getUint32(6) !== 0 ||
       header.getUint16(10) !== 0 || ![3, 4].includes(header.getUint16(12)) || header.getUint32(14) !== summary.height ||
       header.getUint32(18) !== summary.width || header.getUint16(22) !== 8 || header.getUint16(24) !== 3)
     throw new SavedPsdError('conversion-failed', 'The PSD header did not match the expected saved drawing.');
-  return { ...packet, status: 'success', nativeId: summary.id, sourceHash, psdHash: await sha(psd),
+  return { ...packet, status: 'success', nativeId: summary.id, sourceHash, psdHash: await hashBytes(psd),
     width: summary.width, height: summary.height, psd, notices };
 }
 
 export function exportSavedNativePsd(request: SavedNativePsdRequest): Promise<SavedNativePsdResult> {
+  return exportSavedNativePsdWithBudget(request, browserBudget, sha);
+}
+
+/** The fixed Node file entry supplies its separately reviewed process budget. */
+export function exportSavedNativePsdWithBudget(request: SavedNativePsdRequest, budget: SavedNativePsdBudget, hashBytes: HashBytes): Promise<SavedNativePsdResult> {
   // Keep the transferred Native input out of the export phase's promise closures.
-  return decodeRequest(request).then(encodeDocument).catch(error => {
+  return decodeRequest(request, budget, hashBytes).then(decoded => encodeDocument(decoded, budget, hashBytes)).catch(error => {
     if (error instanceof PsdOutputSizeLimitError) return { ...packet, status: 'error', code: 'limit', detail: error.message };
     if (error instanceof SavedPsdError) return { ...packet, status: 'error', code: error.code,
       detail: error.message, ...(error.layerName === undefined ? {} : { layerName: error.layerName }) };
