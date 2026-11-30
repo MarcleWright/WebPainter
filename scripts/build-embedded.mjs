@@ -30,11 +30,18 @@ const psdBackend = await build({
 });
 if (Object.values(psdBackend.metafile.outputs).some(output => output.imports.some(dependency => !isBuiltin(dependency.path))))
   throw new Error('The fixed PSD backend must not depend on external modules or asset files.');
+const flatImageAdjustments = {version:1,path:'flat-image-adjustments-v1.mjs'};
+const flatAdjustments = await build({
+  entryPoints:['src/embedded/flat-image-adjustments.ts'], outfile:join('dist-embedded',flatImageAdjustments.path),
+  bundle:true, format:'esm', platform:'neutral', target:'es2022', minify:true, sourcemap:false, metafile:true,
+});
+if (Object.values(flatAdjustments.metafile.outputs).some(output => output.imports.length))
+  throw new Error('The fixed flat image adjustment module must be self-contained.');
 const input = [...files('src'),...files('third_party/libraw'),'LICENSE','LICENSE-MIT','LICENSE-APACHE','scripts/raw/build-libraw.ps1','scripts/embedded-licenses.mjs', 'vite.embedded.config.ts','scripts/build-embedded.mjs','package.json','package-lock.json'];
 const sourceHash = hash(input.sort().map(p => `${p.replaceAll('\\','/')} ${hash(readFileSync(p))}\n`).join(''));
 const entries = files('dist-embedded').filter(p => !p.endsWith('manifest.json')).map(p => ({path:relative('dist-embedded',p).replaceAll('\\','/'), bytes:readFileSync(p).length, sha256:hash(readFileSync(p))}));
 // Report the actual build worktree. A later commit must never relabel an old bundle.
 const uncommitted = !!execFileSync('git',['status','--porcelain'],{encoding:'utf8'}).trim();
-const manifest = {portVersion:4,nativeVersion:1,savedNativePsdBackend,mainBase:execFileSync('git',['merge-base','main','HEAD'],{encoding:'utf8'}).trim(),embeddedCommit:execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim(),sourceHash,uncommitted,bundleHash:hash(JSON.stringify(entries)),files:entries};
+const manifest = {portVersion:4,nativeVersion:1,savedNativePsdBackend,flatImageAdjustments,mainBase:execFileSync('git',['merge-base','main','HEAD'],{encoding:'utf8'}).trim(),embeddedCommit:execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim(),sourceHash,uncommitted,bundleHash:hash(JSON.stringify(entries)),files:entries};
 writeFileSync('dist-embedded/manifest.json',JSON.stringify(manifest,null,2)+'\n');
 console.log(JSON.stringify({bundleHash:manifest.bundleHash, sourceHash,bytes:entries.reduce((n,e)=>n+e.bytes,0)}));

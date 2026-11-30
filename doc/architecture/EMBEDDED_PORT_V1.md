@@ -24,6 +24,12 @@ Worker 使用既有 PSD exporter 与 Photoshop 后处理。已知尺寸的中间
 
 后台试验包络为 160 MiB 输入、160 MiB 累积稠密分配、25,165,824 像素、单边 8192、16 层、320 MiB 输出及 90 秒截止。这些数值用于后台验证。浏览器 Worker、C2 PNG 和 PSD 导入沿既有版本和预算提供。
 
+## 平面图像调色（2026-11-30）
+
+固定包 manifest 的 `flatImageAdjustments` 声明版本 `1` 和 `flat-image-adjustments-v1.mjs`。宿主以已校验的固定包路径导入同一 ESM 字节。模块导出 `FLAT_IMAGE_ADJUSTMENTS_VERSION`、`validateFlatImageAdjustments(adjustments)` 和 `applyFlatImageAdjustments(rgba, width, height, adjustments)`。校验入口抛出对宿主无关的参数错误。处理入口在全部校验完成后原地修改独占的连续 straight sRGB RGBA8，支持 `Uint8Array` 和 `Uint8ClampedArray` 非共享缓冲区视图及非零偏移。无效请求保留调用前的输入。
+
+宽高均为 1 至 8192 整数，面积至多 20,000,000 像素，视图长度须恰为宽乘高乘四。配方数组允许零至三项，各类型至多一次。参数使用原 WP `curves`、`hueSaturation` 和 `colorBalance` 的字段。曲线坐标使用 0 至 255 的整数，X 严格递增。色相／饱和度保持 Colorize 关闭，分色的四个端点使用 0 至 359 度的整数，按单圈顺时针排列。色相调整量继续接受范围内的有限小数。依数组顺序应用现有 WP 算法，最后一次量化回八位。Alpha 和全透明像素的原字节保留。宿主拥有解码与 ICC、几何、启用状态、重放、预算调度及取消。这个入口独立于画板文档、DOM、编辑器及网络。
+
 ## 组合页面 Port 4 / Native 1 扩展（2026-11-18）
 
 `mountPage` 在同一编辑器实例上提供组合页面附加能力 `NEW_DOCUMENT_PICKER_VERSION = 1`。空文档态用 `showNewDocumentPicker` 显示共用 WP 预设和受限像素尺寸，立即确认请求已受理，浏览器随后渲染窗口。用户确认或取消经一次性回调交给宿主。宿主负责其 Artifact 和投影。主动撤销 picker ID 后，旧回调失效。独立 WP 和旧 `mountFrame`／`mountDirect` 保持原入口。
