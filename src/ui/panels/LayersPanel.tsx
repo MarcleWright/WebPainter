@@ -118,15 +118,17 @@ export function LayersPanel() {
   collect(doc.root.children);
 
   const select = (l: Layer, e: React.MouseEvent) => {
+    if (s.hasDeferredRaster(l.id)) return;
     if((l.id!==s.activeLayerId||s.editMask||e.shiftKey||e.ctrlKey||e.metaKey)&&!finishPen(s))return;
     if (e.ctrlKey || e.metaKey) s.toggleSelected(l.id);
     else if (e.shiftKey && lastClicked.current) {
       const a = flatVisible.findIndex((x) => x.id === lastClicked.current), b = flatVisible.findIndex((x) => x.id === l.id);
-      const [lo, hi] = [Math.min(a, b), Math.max(a, b)];
-      s.selectedIds.clear();
-      for (let i = lo; i <= hi; i++) s.selectedIds.add(flatVisible[i].id);
-      s.activeLayerId = l.id;
-      s.notify();
+      if (a === -1 || b === -1) {
+        if (!s.setActive(l.id)) return;
+      } else {
+        const [lo, hi] = [Math.min(a, b), Math.max(a, b)];
+        if (!s.selectRange(flatVisible.slice(lo, hi + 1).map(layer => layer.id), l.id)) return;
+      }
     } else s.setActive(l.id);
     lastClicked.current = l.id;
     s.editMask = false;
@@ -173,6 +175,7 @@ export function LayersPanel() {
   };
 
   const onDragStart = (l: Layer, e: React.DragEvent) => {
+    if (s.hasDeferredRaster(l.id)) { e.preventDefault(); return; }
     const ids = s.selectedIds.has(l.id) ? L.topLevelSelection(s).map((x) => x.id) : [l.id];
     dragIds.current = ids;
     e.dataTransfer.setData('application/x-celenne-layers', ids.join(','));
@@ -191,6 +194,7 @@ export function LayersPanel() {
     e.stopPropagation();
     const d = drop;
     setDrop(null);
+    if (s.hasDeferredRasters) return;
     if (e.dataTransfer.files.length) {
       // Files from the OS: new layers.
       for (const f of [...e.dataTransfer.files]) {

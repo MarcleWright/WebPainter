@@ -87,6 +87,7 @@ export class Editor {
   activate(id: string): boolean {
     if (this.activeId === id) return true;
     if (!finishPen(this.active)) return false;
+    this.active?.cancelDeferredRasterRequests();
     this.cancelTool();
     this.activeId = id;
     this.syncSessions();

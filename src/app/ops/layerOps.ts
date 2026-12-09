@@ -172,6 +172,15 @@ export function toggleVisibility(id: LayerId, solo = false): void {
   const s = need();
   const l = s?.doc.getLayer(id);
   if (!s || !l) return;
+  if (s.hasDeferredRasters && solo) return;
+  if (s.hasDeferredRaster(id)) {
+    void s.requestDeferredRaster(id).then(loaded => {
+      if (loaded && editor.active === s && s.canEdit() && !s.closeRequested && s.doc.getLayer(id) === l && !l.visible) {
+        toggleVisibility(id);
+      }
+    });
+    return;
+  }
   if (solo) {
     // Alt-click: show only this layer (toggle back when repeated).
     const siblings = (l.parent ?? s.doc.root).children;

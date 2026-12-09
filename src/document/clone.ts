@@ -52,6 +52,7 @@ function cloneChannels(ch: AlphaChannel[]): AlphaChannel[] {
 }
 
 export function captureState(doc: CelenneDocument): DocumentState {
+  if (!doc.rasterStateComplete()) throw Error('Wait for the source layers to finish loading.');
   return {
     canvas: { ...doc.canvas },
     profile: { ...doc.profile },

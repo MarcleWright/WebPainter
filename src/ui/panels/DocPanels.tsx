@@ -34,12 +34,13 @@ export function HistoryPanel() {
   if (!s) return <div className="panel"><div className="empty">No document</div></div>;
   const h = s.history;
   const blocked=!!penSession(s);
+  const snapshotBlocked = blocked || !h.canSnapshot;
   const history=(fn:()=>unknown)=>{if(penHistoryAllowed(s))fn();};
   return (
     <div className="panel">
       <div className="list" style={{ flex: 1, overflow: 'auto' }}>
         {h.snapshots.map((sn) => (
-          <div key={sn.id} className="list-item" aria-disabled={blocked} onClick={() => history(()=>h.restoreSnapshot(sn.id))} onContextMenu={(e) => { e.preventDefault(); openContextMenu([{ type: 'item', label: 'Rename Snapshot', run: () => setRenaming(sn.id) }, { type: 'item', label: 'Delete Snapshot', run: () => h.deleteSnapshot(sn.id) }], e.clientX, e.clientY); }} title="Click to restore this snapshot (undoable)">
+          <div key={sn.id} className="list-item" aria-disabled={snapshotBlocked} onClick={() => { if (!snapshotBlocked) history(()=>h.restoreSnapshot(sn.id)); }} onContextMenu={(e) => { e.preventDefault(); openContextMenu([{ type: 'item', label: 'Rename Snapshot', run: () => setRenaming(sn.id) }, { type: 'item', label: 'Delete Snapshot', run: () => h.deleteSnapshot(sn.id) }], e.clientX, e.clientY); }} title="Click to restore this snapshot (undoable)">
             <Icon name="snapshot" size={14} />
             {renaming === sn.id ? (
               <input className="txt" autoFocus defaultValue={sn.name} onKeyDown={(e) => { if (isComposing(e)) return; e.stopPropagation(); if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }} onBlur={(e) => { h.renameSnapshot(sn.id, e.target.value); setRenaming(null); }} />
@@ -64,7 +65,7 @@ export function HistoryPanel() {
       <div className="panel-toolbar">
         <span className="faint">{h.entries.length} states · {(h.memoryBytes() / 1048576).toFixed(1)} MB</span>
         <div className="spacer" />
-        <IconButton icon="snapshot" title="Create new snapshot" disabled={blocked} onClick={() => history(()=>h.createSnapshot())} />
+        <IconButton icon="snapshot" title="Create new snapshot" disabled={snapshotBlocked} onClick={() => history(()=>h.createSnapshot())} />
         <IconButton icon="trash" title="Clear history (keeps current state)" disabled={blocked} onClick={() => history(()=>h.clear('Current State'))} />
       </div>
     </div>

@@ -171,6 +171,8 @@ export class History {
   // -------------------------------------------------------------------------------------------
   // Snapshots
   // -------------------------------------------------------------------------------------------
+  get canSnapshot(): boolean { return this.doc.rasterStateComplete(); }
+
   createSnapshot(name?: string): HistorySnapshot {
     const s: HistorySnapshot = { id: newId('snap'), name: name ?? `Snapshot ${this.snapshots.length + 1}`, time: Date.now(), state: captureState(this.doc) };
     this.snapshots.push(s);
@@ -180,6 +182,7 @@ export class History {
 
   /** Restores a snapshot as an undoable step. */
   restoreSnapshot(id: string): void {
+    if (!this.canSnapshot) return;
     const s = this.snapshots.find((x) => x.id === id);
     if (!s) return;
     this.push(new DocumentStateCommand(`Snapshot: ${s.name}`, captureState(this.doc), s.state));

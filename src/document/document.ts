@@ -67,6 +67,8 @@ export class CelenneDocument {
   rev = 0;
   /** Session-owned guard for shared mutation helpers; output snapshots remain editable in isolation. */
   editingAllowed: () => boolean = () => true;
+  /** Open sessions can defer source pixels; whole-document consumers require all of them. */
+  rasterStateComplete: () => boolean = () => true;
 
   private listeners = new Set<DocumentListener>();
   private pending: DocumentChange[] = [];

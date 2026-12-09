@@ -5,12 +5,13 @@ import {finishPen,readPenSession} from '../tools/penSession';
 import { maybeOffload, scratchAvailable } from '../history/scratch';
 import { CelenneDocument } from '../document/document';
 import { newId } from '../document/ids';
-import type { Layer, LayerId } from '../document/types';
+import type { Layer, LayerId, PixelLayer } from '../document/types';
 import { hasRaster } from '../document/types';
 import { Command, History } from '../history/history';
 import { RenderEngine } from '../rendering/renderEngine';
 import { ViewTransform } from '../rendering/viewport';
 import type { RasterTarget } from '../commands/rasterTarget';
+import type { TiledRaster } from '../image-engine/tiledRaster';
 
 export type SessionMode =
   | { kind: 'none' }
@@ -19,6 +20,15 @@ export type SessionMode =
   | { kind: 'text'; layerId: LayerId; isNew: boolean };
 
 const historyHooks: ((s: DocumentSession) => void)[] = [];
+
+type RasterSource = { revision: string; layerId: LayerId };
+type RasterLoad = (source: RasterSource, signal: AbortSignal) => Promise<RasterSource & { raster: TiledRaster }>;
+type DeferredRaster = {
+  layer: PixelLayer;
+  placeholder: TiledRaster;
+  version: number;
+  flight?: { abort: AbortController; completion: Promise<boolean> };
+};
 
 /** Runs after every history change (push, undo, redo) of every session. */
 export function addHistoryHook(h: (s: DocumentSession) => void): void {
@@ -64,6 +74,71 @@ export class DocumentSession {
   private ownsCommit(token:symbol):boolean { return !this.disposed&&this.editOwners.size===1&&this.editOwners.get(token)==='transform'; }
   private disposed = false;
   canEdit(): boolean { return !this.editProtected && !this.disposed; }
+
+  private deferred: { revision: string; layers: Map<LayerId, DeferredRaster>; load: RasterLoad } | null = null;
+  get hasDeferredRasters(): boolean { return !!this.deferred?.layers.size; }
+  hasDeferredRaster(id: LayerId): boolean { return this.deferred?.layers.has(id) ?? false; }
+
+  /** A1 opt-in. Only isolated opens with flat, normal RGB8 raster layers may use this entry. */
+  deferRasters(revision: string, ids: readonly LayerId[], load: RasterLoad): void {
+    if (this.disposed || this.deferred || this.history.canUndo || this.history.canRedo || this.history.snapshots.length || !revision || !ids.length
+      || this.doc.canvas.colorMode !== 'rgb' || this.doc.canvas.bitDepth !== 8
+      || this.doc.root.children.some(l => l.kind !== 'pixel' || l.blendMode !== 'normal' || l.clipping || l.mask || l.vectorMask || l.effects)) {
+      throw Error('Unsupported deferred raster session');
+    }
+    const layers = new Map<LayerId, DeferredRaster>();
+    for (const id of ids) {
+      const layer = this.doc.getLayer(id);
+      if (!layer || layer.kind !== 'pixel' || layer.visible || layer.parent !== this.doc.root
+        || layer.raster.channels !== 4 || layer.raster.depth !== 8 || layer.raster.fill
+        || layer.raster.tiles.size || layer.raster.companion || layers.has(id)) {
+        throw Error('Invalid deferred raster layer');
+      }
+      layers.set(id, { layer, placeholder: layer.raster, version: layer.raster.version });
+    }
+    this.deferred = { revision, layers, load };
+    if (this.activeLayerId && layers.has(this.activeLayerId)) {
+      this.setActive(this.doc.root.children.findLast(l => l.visible)?.id ?? null);
+    }
+    this.notify();
+  }
+
+  async requestDeferredRaster(id: LayerId): Promise<boolean> {
+    const owner = this.deferred;
+    const entry = owner?.layers.get(id);
+    if (!owner || !entry) return !this.disposed;
+    if (this.disposed || this.closeRequested) return false;
+    if (entry.flight) return entry.flight.completion;
+    const abort = new AbortController();
+    const completion = Promise.resolve().then(async () => {
+      try {
+        if (abort.signal.aborted) return false;
+        const result = await owner.load({ revision: owner.revision, layerId: id }, abort.signal);
+        if (abort.signal.aborted || this.disposed || this.closeRequested || owner.layers.get(id) !== entry
+          || result.revision !== owner.revision || result.layerId !== id
+          || this.doc.getLayer(id) !== entry.layer || entry.layer.visible || entry.layer.parent !== this.doc.root
+          || entry.layer.raster !== entry.placeholder || entry.placeholder.version !== entry.version
+          || result.raster.channels !== 4 || result.raster.depth !== 8 || result.raster.fill || result.raster.companion) return false;
+        entry.placeholder.restore(result.raster.snapshot());
+        owner.layers.delete(id);
+        this.doc.emit({ type: 'pixels', layerId: id, rect: null });
+        return true;
+      } catch {
+        return false;
+      } finally {
+        if (entry.flight?.abort === abort) entry.flight = undefined;
+      }
+    });
+    entry.flight = { abort, completion };
+    return completion;
+  }
+
+  cancelDeferredRasterRequests(): void {
+    for (const entry of this.deferred?.layers.values() ?? []) {
+      entry.flight?.abort.abort();
+      entry.flight = undefined;
+    }
+  }
 
   /** Serialize recovery writes/removal for this document only. */
   recoveryWrite: Promise<void> = Promise.resolve();
@@ -116,6 +191,7 @@ export class DocumentSession {
     this.history = new History(doc, initialLabel);
     this.history.canMutate = owner => this.canEdit() || !!owner && this.ownsCommit(owner);
     doc.editingAllowed = () => this.canEdit();
+    doc.rasterStateComplete = () => !this.hasDeferredRasters;
     this.engine = new RenderEngine(doc);
     this.savedEntryId = this.history.current.id;
     const top = doc.root.children[doc.root.children.length - 1];
@@ -175,6 +251,7 @@ export class DocumentSession {
   }
 
   setActive(id: LayerId | null, additive = false): boolean {
+    if (id && this.hasDeferredRaster(id)) return false;
     if ((id!==this.activeLayerId||this.activeChannelId) && !finishPen(this)) return false;
     if (!additive) this.selectedIds.clear();
     this.activeLayerId = id;
@@ -187,6 +264,7 @@ export class DocumentSession {
   }
 
   toggleSelected(id: LayerId): void {
+    if (this.hasDeferredRaster(id)) return;
     if (!finishPen(this)) return;
     if (this.selectedIds.has(id)) {
       this.selectedIds.delete(id);
@@ -196,6 +274,15 @@ export class DocumentSession {
       this.activeLayerId = id;
     }
     this.notify();
+  }
+
+  selectRange(ids: readonly LayerId[], active: LayerId): boolean {
+    if (this.hasDeferredRaster(active) || !finishPen(this)) return false;
+    this.selectedIds.clear();
+    for (const id of ids) if (!this.hasDeferredRaster(id)) this.selectedIds.add(id);
+    this.activeLayerId = active;
+    this.notify();
+    return true;
   }
 
   selectedLayers(): Layer[] {
@@ -246,6 +333,7 @@ export class DocumentSession {
   dispose(): void {
     this.cancelTransformTask?.();
     this.disposed = true;
+    this.cancelDeferredRasterRequests();
     this.notify();
     this.hiddenWorkPath=null;
     if (this.offloadTimer) clearTimeout(this.offloadTimer);

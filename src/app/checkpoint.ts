@@ -12,7 +12,7 @@ export function hasUncommittedChanges(s:DocumentSession):boolean {
     || editor.active===s && (inputPointerBusy() || editor.hasPendingToolInteraction());
 }
 export function checkpointReady(s:DocumentSession):boolean {
-  return editor.session(s.id)===s && s.canEdit() && !hasUncommittedChanges(s);
+  return editor.session(s.id)===s && s.canEdit() && !s.hasDeferredRasters && !hasUncommittedChanges(s);
 }
 /** Never capture reentrantly from doc.emit or before the current tool handler has completed. */
 export function onCheckpointChange(s:DocumentSession,listener:()=>void):()=>void {
